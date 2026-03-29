@@ -15,6 +15,14 @@
 		CONTEXT_LIMIT_TOKENS: 200000
 	});
 
+	CC.CURFEW = Object.freeze({
+		UTC_START_HOUR: 13,  // KST 22:00
+		UTC_END_HOUR: 19,    // KST 04:00
+		LABEL_RED: 'Curfew in',
+		LABEL_BLUE: 'Curfew ends in',
+		LABEL_PEAK: '⚡ Peak window — curfew rates apply'
+	});
+
 	CC.COLORS = Object.freeze({
 		PROGRESS_FILL_DARK: '#2c84db',
 		PROGRESS_FILL_LIGHT: '#5aa6ff',
@@ -23,6 +31,8 @@
 		PROGRESS_MARKER_DARK: '#ffffff',
 		PROGRESS_MARKER_LIGHT: '#111111',
 		RED_WARNING: '#ce2029',
+		CURFEW_RED: '#d94040',
+		CURFEW_BLUE: '#4a90d9',
 		BOLD_LIGHT: '#141413',
 		BOLD_DARK: '#faf9f5'
 	});

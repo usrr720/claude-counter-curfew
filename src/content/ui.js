@@ -10,27 +10,101 @@
 	}
 
 	function formatResetCountdown(timestampMs) {
-		// <= 0: reset time reached
 		const diffMs = timestampMs - Date.now();
-		if (diffMs <= 0) return '0s';
+		if (diffMs <= 0) return '0m';
 
-		// < 1 min: show seconds
-		const totalSeconds = Math.floor(diffMs / 1000);
-		if (totalSeconds < 60) return `${totalSeconds}s`;
-
-		// < 1 hour: show minutes
-		const totalMinutes = Math.round(totalSeconds / 60);
+		const totalMinutes = Math.round(diffMs / (1000 * 60));
 		if (totalMinutes < 60) return `${totalMinutes}m`;
 
-		// < 1 day: show hours
 		const hours = Math.floor(totalMinutes / 60);
 		const minutes = totalMinutes % 60;
 		if (hours < 24) return `${hours}h ${minutes}m`;
 
-		// >= 1 day: show days
 		const days = Math.floor(hours / 24);
 		const remHours = hours % 24;
 		return `${days}d ${remHours}h`;
+	}
+
+	function formatCurfewCountdown(targetMs) {
+		const diffMs = targetMs - Date.now();
+		if (diffMs <= 0) return '0:00';
+		const totalSec = Math.ceil(diffMs / 1000);
+		const h = Math.floor(totalSec / 3600);
+		const m = Math.floor((totalSec % 3600) / 60);
+		const s = totalSec % 60;
+		if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+		return `${m}:${String(s).padStart(2, '0')}`;
+	}
+
+	/**
+	 * Determine curfew state relative to the 5H session window.
+	 * Curfew = KST 22:00–04:00 = UTC 13:00–19:00 daily.
+	 *
+	 * Returns: { type: 'red'|'blue'|'peak'|'none', targetMs?: number }
+	 *   red  = curfew start falls within window, countdown to curfew start
+	 *   blue = curfew end falls within window (or no window & in curfew), countdown to curfew end
+	 *   peak = window entirely inside curfew, show static message
+	 *   none = no overlap or not relevant
+	 */
+	function getCurfewState(now, windowStartMs, windowEndMs) {
+		const S = CC.CURFEW.UTC_START_HOUR;
+		const E = CC.CURFEW.UTC_END_HOUR;
+
+		const isInCurfew = () => {
+			const h = new Date(now).getUTCHours();
+			return h >= S && h < E;
+		};
+
+		// No window data — if currently in curfew show blue, else nothing
+		if (!windowStartMs || !windowEndMs) {
+			if (isInCurfew()) {
+				const end = new Date(now);
+				end.setUTCHours(E, 0, 0, 0);
+				if (end.getTime() <= now) end.setUTCDate(end.getUTCDate() + 1);
+				return { type: 'blue', targetMs: end.getTime() };
+			}
+			return { type: 'none' };
+		}
+
+		// Find the curfew period(s) that could overlap with the 5H window.
+		// Check day-of-windowStart ±1 to cover edge cases.
+		const base = new Date(windowStartMs);
+		base.setUTCHours(S, 0, 0, 0);
+		const candidates = [];
+		for (let d = -1; d <= 1; d++) {
+			const cs = new Date(base);
+			cs.setUTCDate(cs.getUTCDate() + d);
+			const ce = new Date(cs);
+			ce.setUTCHours(E, 0, 0, 0);
+			candidates.push({ start: cs.getTime(), end: ce.getTime() });
+		}
+
+		for (const c of candidates) {
+			const overlaps = windowStartMs < c.end && windowEndMs > c.start;
+			if (!overlaps) continue;
+
+			// Case 3: window entirely inside curfew
+			if (windowStartMs >= c.start && windowEndMs <= c.end) {
+				return { type: 'peak' };
+			}
+
+			// Case 1: curfew start inside window → red if we haven't passed it yet
+			if (windowStartMs < c.start && windowEndMs > c.start && now < c.start) {
+				return { type: 'red', targetMs: c.start };
+			}
+
+			// Case 2: curfew end inside window → blue if we haven't passed it yet
+			if (windowStartMs < c.end && windowEndMs > c.end && now < c.end) {
+				return { type: 'blue', targetMs: c.end };
+			}
+
+			// We're past the actionable boundary but still in curfew → blue to curfew end
+			if (now >= c.start && now < c.end) {
+				return { type: 'blue', targetMs: c.end };
+			}
+		}
+
+		return { type: 'none' };
 	}
 
 	function setupTooltip(element, tooltip, { topOffset = 10 } = {}) {
@@ -124,6 +198,9 @@
 			this.sessionWindowStartMs = null;
 			this.weeklyWindowStartMs = null;
 			this.refreshingUsage = false;
+
+			this.curfewSpan = null;
+			this.curfewState = { type: 'none' };
 
 			this.domObserver = null;
 		}
@@ -260,6 +337,10 @@
 			this.usageLine.appendChild(this.sessionGroup);
 			this.usageLine.appendChild(this.weeklyGroup);
 
+			this.curfewSpan = document.createElement('span');
+			this.curfewSpan.className = 'cc-curfew cc-hidden';
+			this.usageLine.appendChild(this.curfewSpan);
+
 			this.refreshProgressChrome();
 
 			this.usageLine.addEventListener('click', async () => {
@@ -300,6 +381,12 @@
 			setupTooltip(
 				this.weeklyGroup,
 				makeTooltip("7-day usage window.\nThe bar shows your usage.\nThe line marks where you are in the window."),
+				{ topOffset: 8 }
+			);
+
+			setupTooltip(
+				this.curfewSpan,
+				makeTooltip("Curfew: KST 22:00–04:00 (peak rate-limit hours).\nRed = curfew approaching, use your limit now.\nBlue = in curfew, wait for it to end."),
 				{ topOffset: 8 }
 			);
 		}
@@ -570,6 +657,31 @@
 			}
 
 			this._updateMarkers();
+			this._updateCurfew();
+		}
+
+		_updateCurfew() {
+			if (!this.curfewSpan) return;
+			const now = Date.now();
+			const state = getCurfewState(now, this.sessionWindowStartMs, this.sessionResetMs);
+			this.curfewState = state;
+
+			if (state.type === 'none') {
+				this.curfewSpan.classList.add('cc-hidden');
+				return;
+			}
+
+			this.curfewSpan.classList.remove('cc-hidden');
+			this.curfewSpan.classList.toggle('cc-curfew--red', state.type === 'red');
+			this.curfewSpan.classList.toggle('cc-curfew--blue', state.type === 'blue');
+			this.curfewSpan.classList.toggle('cc-curfew--peak', state.type === 'peak');
+
+			if (state.type === 'peak') {
+				this.curfewSpan.textContent = CC.CURFEW.LABEL_PEAK;
+			} else if (state.targetMs) {
+				const label = state.type === 'red' ? CC.CURFEW.LABEL_RED : CC.CURFEW.LABEL_BLUE;
+				this.curfewSpan.textContent = `${label} ${formatCurfewCountdown(state.targetMs)}`;
+			}
 		}
 	}
 
